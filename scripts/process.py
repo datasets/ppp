@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 import logging
-from os import path, makedirs, listdir
+from os import path, makedirs
 
 # External modules.
 from lxml import etree
-from requests import get
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+session = requests.Session()
+session.headers['User-Agent'] = 'datahub-commons-refresh/1.0 (+https://github.com/datasets; hello@datahub.io)'
+session.mount('https://', HTTPAdapter(max_retries=Retry(
+    total=5, backoff_factor=2, status_forcelist=[429, 500, 502, 503, 504])))
 
 logger = logging.getLogger()
 
@@ -15,14 +22,15 @@ class WorldBankAPIXML:
     * Does not provide a next link etc.
     '''
     def __init__(self, endpoint):
-        self.base_url = 'http://api.worldbank.org'
+        self.base_url = 'https://api.worldbank.org/v2'
         self.endpoint = '/'.join([self.base_url, endpoint])
         self.payload = { 'format': 'xml', 'page': 1, 'per_page': 100 }
         self.pages = 0
 
     def get_page(self, page):
         self.payload['page'] = page
-        res = get(self.endpoint, params=self.payload)
+        res = session.get(self.endpoint, params=self.payload, timeout=60)
+        res.raise_for_status()
         return res.content
 
     def get_pages(self, content):
@@ -57,7 +65,9 @@ class CountriesEndpoint:
         return element.find('wb:name', namespaces=self.ns).text
 
     def get_id(self, element):
-        return element.attrib['id']
+        # Indicator data is keyed by the ISO-2 code; the v2 API's country id is ISO-3
+        iso2 = element.find('wb:iso2Code', namespaces=self.ns)
+        return iso2.text if iso2 is not None else element.attrib['id']
 
     def get_country(self, element):
         country = []
@@ -87,46 +97,39 @@ def setup():
 def safe_filename(string):
     return ''.join([c for c in string if c.isalpha()]).lower()
 
-def retrieve_indicator(id, name, indicator):
-    '''
-    Retrieve and save indicator XML files
-    1. Build an endpoint string from an ISO-3 code and indicator
-    2. Retrieve the XML data
-    3. Build a filename string from a country name
-    4. Save the XML data to a file
-    '''
-    endpoint = '/'.join(['countries', id, 'indicators', indicator])
-    wb = WorldBankAPIXML(endpoint)
-    content = wb.get_page(1)
-    filename = safe_filename(name) + '.xml'
-    dest = path.join('tmp', filename)
-    with open(dest, 'wb') as file:
-        logger.info("Writing {filename}".format(filename=filename))
-        file.write(content)
+INDICATOR = 'PA.NUS.PPP'
+ALL_FILE = path.join('tmp', 'all.xml')
 
 def retrieve():
     '''
-    Retrieve our data from the World Bank API
-    1. Retrieve ISO-3 codes and country names
-    2. Retrieve and save indicator XML files
+    Retrieve our data from the World Bank API in one request (one request per
+    country was slow and flaky from Actions)
     '''
-    indicator = 'pa.nus.ppp'
-    for id, name in CountriesEndpoint().list_all():
-        retrieve_indicator(id, name, indicator)
+    endpoint = '/'.join(['countries', 'all', 'indicators', INDICATOR])
+    wb = WorldBankAPIXML(endpoint)
+    wb.payload['per_page'] = 30000
+    content = wb.get_page(1)
+    if int(etree.fromstring(content).get('pages')) != 1:
+        raise RuntimeError('World Bank API returned more than one page; raise per_page')
+    with open(ALL_FILE, 'wb') as file:
+        file.write(content)
 
 def xml_to_csv():
     '''
-    Transform all the XML files in a directory to CSV-like strings.
+    Keep only countries (not regional/income aggregates) and transform to CSV-like text.
     '''
+    countries = {id for id, name in CountriesEndpoint().list_all()}
+    if len(countries) < 150:
+        raise RuntimeError('Only {} countries listed by the World Bank API'.format(len(countries)))
+    ns = {'wb': 'http://www.worldbank.org'}
+    doc = etree.parse(ALL_FILE)
+    root = doc.getroot()
+    for el in root.findall('wb:data', namespaces=ns):
+        if el.find('wb:country', namespaces=ns).get('id') not in countries:
+            root.remove(el)
     xslt = path.join('scripts/xslt', 'pa-nus-ppp.xslt')
-    xslt_root = etree.parse(xslt)
-    transform = etree.XSLT(xslt_root)
-    for filename in listdir('tmp'):
-        if filename.endswith('.xml'):
-            xml = path.join('tmp', filename)
-            doc = etree.parse(xml)
-            result_tree = transform(doc)
-            yield result_tree
+    transform = etree.XSLT(etree.parse(xslt))
+    yield transform(doc)
 
 def extract():
     '''
