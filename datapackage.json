@@ -1,4 +1,5 @@
 {
+  "upkeep": {"mode": "living", "refresh": "annual", "workflow": ".github/workflows/ci.yaml"},
   "description": "Data are sourced from the World Bank, International Comparison Program database. One dataset is provided: PPP conversion factor, GDP (LCU per international $).",
   "licenses": [
     {
