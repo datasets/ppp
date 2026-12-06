@@ -26,6 +26,8 @@ jobs:
       - name: Update data
         run: make data
 
+      - uses: datasets/datapressr/.github/actions/data-gate@main
+
       - name: Commit and push updates
         run: |
           git config --global user.name "GitHub Action"
